@@ -93,6 +93,17 @@ def create_app(db, scan_callback=None):
     app = Flask(__name__, static_folder=str(STATIC_DIR))
     app.config["JSON_AS_ASCII"] = False   # allow Persian text in JSON
 
+    @app.before_request
+    def _same_site_only():
+        """The API has no login: another web page open in the same browser must not be able to call it."""
+        if not request.path.startswith("/api/"):
+            return None
+        origin = request.headers.get("Origin")
+        if request.headers.get("Sec-Fetch-Site") == "cross-site" or \
+                (origin and origin.split("://", 1)[-1].lower() != request.host.lower()):
+            return jsonify({"error": "cross-site request refused"}), 403
+        return None
+
     # ── SSE subscriber registry ──────────────────────────────────────────
     _sse_queues: list[queue.Queue] = []
     _sse_lock = threading.Lock()
@@ -2556,9 +2567,10 @@ def create_app(db, scan_callback=None):
     return app
 
 
-def run_server(db, host: str = "0.0.0.0", port: int = 5000,
+def run_server(db, host: str = "127.0.0.1", port: int = 5000,
                scan_callback=None):
-    """Start Flask in a daemon thread.  Returns the app object."""
+    """Start Flask in a daemon thread.  Returns the app object.  Only this computer can reach it unless ``host`` says
+    otherwise: there is no login."""
     app = create_app(db, scan_callback)
 
     def _run():

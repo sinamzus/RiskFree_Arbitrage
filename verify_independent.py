@@ -252,6 +252,30 @@ def verify(db_path: str, res: dict) -> dict:
     p = res.get("params") or {}
     trades = res.get("trades") or []
     raw = _Raw(str(db_path))
+    # unit splits: the backtest states everything in the latest units; the raw data are in the units of their day
+    splits = collections.defaultdict(list)
+    for s in res.get("splits") or []:
+        splits[s["symbol"]].append((int(s["date"]), float(s["factor"])))
+
+    def in_day_units(sym, d):
+        f = 1.0
+        for day, k in splits.get(sym, ()):
+            if d < day:
+                f *= k
+        return f
+
+    def fit(nav, px, sym, d):
+        """The NAV on the scale of the price: around a split the fund may publish it in the other units for some days."""
+        near = [k for day, k in splits.get(sym, ()) if abs(_day(d) - _day(day)) <= 10]
+        if not near or not nav or nav <= 0:
+            return nav
+        return min([nav] + [nav * x for k in near for x in (k, 1.0 / k)], key=lambda v: max(v / px, px / v))
+
+    if splits:
+        trades = [dict(t, entry_price=t["entry_price"] / in_day_units(t["symbol"], t["entry_date"]),
+                       nav_entry=t["nav_entry"] / in_day_units(t["symbol"], t["entry_date"]),
+                       exit_price=t["exit_price"] / in_day_units(t["symbol"], t["exit_date"]),
+                       nav_exit=t["nav_exit"] / in_day_units(t["symbol"], t["exit_date"])) for t in trades]
     # order-book datasets: "hybrid" (decisions at the NAV dump's snapshot instants) and "tse" (decisions on a fixed
     # time grid, NAV = the one known at each grid instant); both fill against the real book
     hybrid = p.get("dataset") in ("hybrid", "tse")
@@ -279,6 +303,7 @@ def verify(db_path: str, res: dict) -> dict:
         ("budget", "participation budget per fund and day", pct > 0),
         ("arith", "fees and net P&L of every record", True),
         ("order", "no exit before entry; minimum hold respected", True),
+        ("splits", "every reported unit split is an overnight jump of the raw trade prices", bool(splits) and raw.has_tse),
         ("cash", "cash never negative; final capital = initial + all records", not res.get("trades_truncated")),
     )}
 
@@ -289,6 +314,17 @@ def verify(db_path: str, res: dict) -> dict:
             sid_of[t["symbol"]] = s[0] if s else None
             if not s:
                 notes.append(f"fund {t['symbol']}: not found in nav_symbol_map")
+
+    for sym, lst in splits.items():
+        px = raw.closes(sid_of[sym]) if sid_of.get(sym) else {
+            d: v for s in raw.sids_of(sym)[:1] for d, v in raw.closes(s).items()}
+        for day, k in lst if raw.has_tse else ():
+            a, b = max((d for d in px if d < day), default=None), min((d for d in px if d >= day), default=None)
+            jump = px[b] / px[a] if a and b else None
+            if jump is None or abs(jump / k - 1) > 0.25:
+                C["splits"].bad(f"{sym} {day}: reported factor {k:.4g}, trade prices moved by {jump}")
+            else:
+                C["splits"].ok()
 
     def units(t, side):
         return (t["buy_notional"] / t["entry_price"]) if side == "in" else (t["sell_notional"] / t["exit_price"])
@@ -312,7 +348,7 @@ def verify(db_path: str, res: dict) -> dict:
         if r is None or (not grid and _ts(r[0], r[1]) != T):
             C["nav_in"].bad(f"{sym} {d} {tm}: no NAV-dump row at the entry instant")
         else:
-            nav = float(r[2])
+            nav = fit(float(r[2]), px, sym, d)
             dev = max(abs(nav - t["nav_entry"]) / nav for t in ts) if nav else 1.0
             age = (T - _ts(r[3], r[4])) if (r[3] and r[4]) else None
             if dev > REL_TOL:
@@ -390,7 +426,8 @@ def verify(db_path: str, res: dict) -> dict:
         if grid:
             # the sale is made on the fund's latest grid quote within the quote age; its NAV is the one known at
             # that quote's instant and must still be current at the sale instant
-            cands = raw.navs_between(sid, T - quote_age, T)
+            cands = [c[:2] + (fit(c[2], ts[0]["exit_price"], sym, d),) + c[3:]
+                     for c in raw.navs_between(sid, T - quote_age, T)]
             want = [t["nav_exit"] for t in ts]
             hit = [c for c in cands if all(abs(c[2] - w) <= REL_TOL * c[2] for w in want)]
             if not hit:
@@ -415,7 +452,8 @@ def verify(db_path: str, res: dict) -> dict:
         if found is None:
             C["nav_out"].bad(f"{sym} {d} {tm}: sold although {why or 'no current quote'}")
         else:
-            dev = max(abs(float(found[2]) - t["nav_exit"]) / float(found[2]) for t in ts)
+            nav = float(found[2]) if grid else fit(float(found[2]), ts[0]["exit_price"], sym, d)
+            dev = max(abs(nav - t["nav_exit"]) / nav for t in ts)
             if dev > REL_TOL:
                 C["nav_out"].bad(f"{sym} {d} {tm}: NAV {[t['nav_exit'] for t in ts]} ≠ the latest quote's "
                                  f"{found[2]} ({found[0]} {found[1]})", dev)
@@ -518,7 +556,9 @@ def verify(db_path: str, res: dict) -> dict:
         funds = [s for s in (raw.sids_of(lab) for lab in (res.get("fund_labels") or [])) if s]
         if not funds and raw.has_tse:
             funds = [[int(r[0])] for r in raw.conn.execute("SELECT DISTINCT symbol_id FROM tse_raw")]
-        series = {s[0]: {d: v for d, v in raw.closes(s[0]).items() if d0 <= d <= d1} for s in funds}
+        name = {s: lab for lab in (res.get("fund_labels") or []) for s in raw.sids_of(lab)}
+        series = {s[0]: {d: v * in_day_units(name.get(s[0]), d) for d, v in raw.closes(s[0]).items() if d0 <= d <= d1}
+                  for s in funds}
         series = {k: v for k, v in series.items() if v}
         days = sorted({d for v in series.values() for d in v})
         if days:

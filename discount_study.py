@@ -1201,19 +1201,12 @@ class Study:
         return out
 
     def _passive_daily(self, lo: int, hi: int) -> dict:
-        """{date: return} of the equal-weight index of the funds (each fund's last price of the day)."""
-        U = self._universe(_to_params(self.base, self._base_cfg()))
-        by_day = {}
-        for it in U["items"]:
-            closes = {}
-            for r in it["rows"]:
-                if r[4] and r[4] > 0:
-                    closes[r[1]] = r[4]
-            ds = sorted(closes)
-            for a, b in zip(ds, ds[1:]):
-                if lo <= b <= hi:
-                    by_day.setdefault(b, []).append(closes[b] / closes[a] - 1.0)
-        return {d: _mean(v) for d, v in by_day.items() if v}
+        """{date: return} of the equal-weight index of the funds — the SAME index as the backtest's benchmark: every
+        traded price of the day counts (also while the NAV was stale) and moves beyond ±30% are data errors."""
+        series = [D._daily_series(D._raw_for(self.db_raw, sid, self.start, self.end, self.base)[0], self.base)[0]
+                  for sid, _l in D._universe(self.db_raw, self.cats, self.symbols)]
+        _first, by_date = D._returns_by_date(series)
+        return {d: _mean(list(v.values())) for d, v in by_date.items() if lo <= d <= hi and v}
 
     def _reliability(self, best, default_rec, qual, allq, nb) -> dict:
         out: dict = {}

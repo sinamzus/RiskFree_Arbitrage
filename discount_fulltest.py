@@ -26,6 +26,7 @@ Run:  python tools/run_tests.py            (add --ui for the browser part)
 from __future__ import annotations
 
 import bisect
+import collections
 import datetime as dt
 import hashlib
 import json
@@ -1090,6 +1091,84 @@ def test_tse_collect(R: Results, db_path: str):
 def _hms_add(t: int, sec: int) -> int:
     s = min(86399, max(0, (t // 10000) * 3600 + (t // 100 % 100) * 60 + t % 100 + sec))
     return (s // 3600) * 10000 + (s // 60 % 60) * 100 + s % 60
+
+
+def _split_fund(path: str, sid: int, day: int, n: float, nav_lag_day: int | None = None) -> None:
+    """Rewrite one fund's raw data as if it had split n-for-1 on ``day``: prices and NAVs / n, volumes × n from then on
+    (the NAV only from ``nav_lag_day``), in the NAV dump and in the TSE trades and book."""
+    import tse_gold as G
+    db = _db(path)
+    with db._conn() as c:
+        c.execute("UPDATE nav_intraday SET last=last/?, close=close/?, vol=vol*? WHERE symbol_id=? AND date>=?", (n, n, n, sid, day))
+        c.execute("UPDATE nav_intraday SET nav=nav/? WHERE symbol_id=? AND date>=?", (n, sid, nav_lag_day or day))
+        days = [r[0] for r in c.execute("SELECT DISTINCT date FROM tse_raw WHERE symbol_id=? AND date>=?", (sid, day))]
+    for d in days:
+        tr, bk = G.load_day(db, sid, d, "trades"), G.load_day(db, sid, d, "book")
+        G.store_day(db, sid, d, "trades", "x", [[r[0], r[1], r[2] / n, r[3] * n, r[4]] for r in tr])
+        G.store_day(db, sid, d, "book", "x", [[r[0], r[1], r[2], r[3] / n, r[4] * n, r[5], r[6] / n, r[7] * n, r[8]] for r in bk])
+
+
+def test_splits(R: Results, db_path: str):
+    """A unit split changes nothing: the same world with one fund split 3-for-1 gives the same backtest, benchmark,
+    optimizer figures and a clean independent verification — also when the NAV is restated a trading day late."""
+    import shutil as _sh
+    import fund_splits as FS
+    import tse_gold as G
+    from verify_independent import verify
+    g = "تجزیهٔ واحد صندوق"
+    plain = db_path + ".nosplit.db"
+    _sh.copyfile(db_path, plain)
+    days = _fake_tse_from_dump(_db(plain), n_days=60)
+    pristine = plain + ".raw"                  # copied before any run: the grids cached in the file are the unsplit ones
+    _sh.copyfile(plain, pristine)
+    hp = _base(dataset="tse", tse_grid_sec=300, fill_mode="hold", fill_max_rel_pct=0.3, position_pct=50, baseline_days=5)
+    ref = D.run_discount_backtest(_db(plain), ["gold"], None, None, None, hp)
+    traded = collections.Counter(t["symbol"] for t in ref["trades"]).most_common(1)[0][0]
+    sid = next(f["symbol_id"] for f in G.gold_funds(_db(plain)) if f["symbol"] == traded)
+    held = max((t for t in ref["trades"] if t["symbol"] == traded), key=lambda t: t["hold_days"])
+    ds = days[sid]
+    i = next((k for k, d in enumerate(ds) if d > held["entry_date"]), len(ds) // 2)      # split while the fund is held
+
+    def study(p):                             # through the optimizer's own path (compiled replay when numba is there)
+        st = S.Study(_db(p), ["gold"], None, None, None, hp, {"fill_switch_pct": [0.3]}, blocks=4, min_trades=1, workers=1)
+        st._open(_db(p))
+        r = st.evaluate({"fill_switch_pct": 0.3})
+        return r["train"]["portfolio_return_pct"], r["hold"]["portfolio_return_pct"]
+    want = study(plain)
+    for lag, name in ((None, "NAV هم‌زمان"), (ds[i + 1], "NAV یک روز دیرتر")):
+        p2 = f"{db_path}.split{lag or 0}.db"
+        _sh.copyfile(pristine, p2)
+        _split_fund(p2, sid, ds[i], 3, lag)
+        out = D.run_discount_backtest(_db(p2), ["gold"], None, None, None, hp)
+        v = verify(p2, json.loads(json.dumps(out, default=str)))
+        a, b = ref["summary"]["portfolio_return_pct"], out["summary"]["portfolio_return_pct"]
+        ba, bb = (x["benchmark"]["rebalanced"]["total_return_pct"] for x in (ref, out))
+        got = study(p2)
+        R.add(g, f"تجزیهٔ ۳ به ۱ وسط نگه‌داری نتیجه را عوض نمی‌کند ({name}): بک‌تست، شاخص، بهینه‌ساز، بررسی مستقل",
+              [(s["symbol"], s["date"]) for s in out["splits"]] == [(traded, ds[i])] and not ref["splits"]
+              and abs(a - b) < 0.01 and abs(ba - bb) < 0.01 and all(abs(x - y) < 0.01 for x, y in zip(want, got)) and v["ok"],
+              f"راهبرد {a} / {b} · شاخص {ba} / {bb} · بهینه‌ساز {want} / {got} · "
+              f"{[(c['name'][:40], c['examples'][:1]) for c in v['checks'] if c['status'] == 'fail']}")
+    row = lambda d, nav, px: (d, 120000, nav, d, px, 1000, 115900)  # noqa: E731
+    up = [row(d, 100.0, 100.0) for d in ds[:8]]
+    bad = [row(d, 100.0, 50.0 if d == ds[4] else 100.0) for d in ds[:8]]                  # price halves for a day, NAV does not
+    big = [row(d, 100.0 if k < 4 else 75.0, 100.0 if k < 4 else 75.0) for k, d in enumerate(ds[:8])]       # a real −25 %
+    R.add(g, "خطای یک‌روزهٔ قیمت (بدون جهش NAV) و افت واقعی، تجزیه حساب نمی‌شوند",
+          not FS.detect(up) and not FS.detect(bad) and not FS.detect(big), "")
+
+
+def test_server_access(R: Results, db):
+    """The dashboard has no login: it listens on this computer only, and other web pages cannot call its API."""
+    import inspect
+    import web_server as W
+    g = "دسترسی به سرور"
+    cl = W.create_app(db).test_client()
+    code = lambda **h: cl.get("/api/disc/optimize/status", headers=h).status_code  # noqa: E731
+    R.add(g, "پیش‌فرض فقط همین کامپیوتر؛ درخواست از صفحهٔ سایت دیگر رد و درخواست خود برنامه پذیرفته می‌شود",
+          inspect.signature(W.run_server).parameters["host"].default == "127.0.0.1"
+          and code() == 200 and code(Origin="http://localhost") == 200
+          and code(Origin="https://evil.example") == 403 and code(**{"Sec-Fetch-Site": "cross-site"}) == 403,
+          f"{code()} {code(Origin='http://localhost')} {code(Origin='https://evil.example')}")
 
 
 def _fake_tse_from_dump(db, n_days: int | None = None, half: float = 0.001):
@@ -2169,6 +2248,14 @@ def test_optimizer_reliability(R: Results, db_path: str):
     rel = r.get("reliability") or {}
     vp = ((rel.get("bootstrap") or {}).get("vs_passive") or {})
     pb = rel.get("pbo") or {}
+    # one index everywhere: the optimizer's daily passive series compounds to the backtest's own benchmark index
+    st = S.Study(_db(db_path), None, None, None, None, hp, {"fill_switch_pct": [0.5]}, blocks=4, min_trades=1, workers=1)
+    bt = D.run_discount_backtest(_db(db_path), None, None, None, None, hp)
+    lv, _n = D._equal_weight_index([D._daily_series(D._load_ex(_db(db_path), sid, bt["warmup"]["effective_start"], None, hp)["raw"], hp)[0]
+                                    for sid, _l in D._universe(_db(db_path), None, None)])
+    st._open(_db(db_path))
+    ix = math.prod(1 + v for v in st._passive_daily(lv[1][0], lv[-1][0]).values())
+    R.add(g, "شاخص هم‌وزن بهینه‌ساز همان شاخص بک‌تست است", abs(ix - lv[-1][1] / lv[0][1]) < 1e-9, f"{ix:.6f} / {lv[-1][1] / lv[0][1]:.6f}")
     ok_sig = (vp.get("p_positive") or 0) >= 0.9 and pb.get("pbo") is not None and pb["pbo"] <= 0.5 \
         and r.get("recommended") is not None and (rel.get("convergence") or {}).get("neighbours_checked", 0) > 0
     R.add(g, "دنیای دارای سیگنال: برتری بر شاخص هم‌وزن معنادار (بوت‌استرپ) و رتبه‌بندی تکرارپذیر (PBO پایین)؛ ترکیب پیشنهادی ناحیهٔ پایدار ساخته می‌شود",
@@ -2430,6 +2517,14 @@ def test_export(R: Results, db):
     R.add(g, "اولین پوش شاخهٔ نتایج را می‌سازد", r1["ok"], r1.get("message", ""))
     ls = git("ls-tree", "-r", "--name-only", "analysis-results", cwd=bare).stdout.split()
     R.add(g, "فایل‌های نتایج روی شاخهٔ راه دور هستند", {"results/backtest.json", "results/optimizer.json", "results/meta.json"} <= set(ls), str(ls))
+    ld = Path(tmp) / "local" / X.LOCAL_DIR
+    ld.mkdir(parents=True)
+    for nm in ("last_study_request.json", "optimizer_cli.json", "stray.json"):
+        (ld / nm).write_text("{}")
+    X.save_local(files, ld.parent)
+    kept = sorted(x.name for x in ld.iterdir())
+    R.add(g, "ذخیرهٔ محلی فقط نتیجه‌های قبلی را جایگزین می‌کند؛ تنظیمات ذخیره‌شدهٔ بهینه‌ساز می‌ماند",
+          kept == ["backtest.json", "last_study_request.json", "meta.json", "optimizer.json", "optimizer_cli.json"], str(kept))
     r2 = X.push_files(Path(work), X.build_files({"backtest": res1}, {}))
     n = git("rev-list", "--count", "analysis-results", cwd=bare).stdout.strip()
     R.add(g, "پوش دوم fast-forward است (تاریخچهٔ هر ارسال می‌ماند)", r2["ok"] and n == "2", f"{n} commit; {r2.get('message', '')}")
@@ -2859,6 +2954,8 @@ def run_all(ui: bool = False, progress: dict | None = None, workdir: str | None 
              ("سفارش‌های پرت", lambda: test_stray_orders(R, tmp)),
              ("جمع‌آوری دادهٔ TSE (طلا)", lambda: test_tse_collect(R, path)),
              ("بک‌تست روی دادهٔ TSE", lambda: (test_tse_dataset(R, path), test_same_instant_sales(R))),
+             ("تجزیهٔ واحد صندوق", lambda: test_splits(R, path)),
+             ("دسترسی به سرور", lambda: test_server_access(R, db)),
              ("تفکیک سود NAV / حباب", lambda: test_attribution(R, db)),
              ("ارسال نتایج برای تحلیل", lambda: test_export(R, db)),
              ("تفسیر زیان", lambda: test_explain(R, db)),

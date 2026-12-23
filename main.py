@@ -573,6 +573,10 @@ def main():
         help="پورت وب سرور (پیش‌فرض: 5000)",
     )
     parser.add_argument(
+        "--host", default="127.0.0.1",
+        help="نشانی شبکهٔ وب سرور (پیش‌فرض: فقط همین کامپیوتر). 0.0.0.0 = همهٔ دستگاه‌های شبکه، بدون رمز",
+    )
+    parser.add_argument(
         "--watch", metavar="MINUTES", type=int, default=0,
         help="حالت مانیتور: هر MINUTES دقیقه اسکن کن (0 = یک‌بار)",
     )
@@ -747,10 +751,12 @@ def main():
             if flask_app and opps:
                 _push_scan(flask_app, opps)
 
-        flask_app = run_server(db, host="0.0.0.0", port=args.port,
+        flask_app = run_server(db, host=args.host, port=args.port,
                                scan_callback=_scan_callback)
         print(f"\n🌐 داشبورد وب:  http://localhost:{args.port}")
         print(f"   در حال بارگذاری تاریخچه در پس‌زمینه — داشبورد از هم‌اکنون در دسترس است")
+        if args.host not in ("127.0.0.1", "localhost"):
+            print("   ⚠ برنامه رمز ندارد: هر دستگاهی در این شبکه می‌تواند آن را باز و اجرا کند")
         print(f"   Ctrl+C برای توقف\n")
 
     # ── Incremental history update ─────────────────────────────────────────

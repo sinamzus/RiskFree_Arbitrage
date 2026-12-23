@@ -88,10 +88,15 @@ def build_files(state: dict, code_version: dict | None = None) -> dict[str, byte
     return files
 
 
+# every file an export can write: a stale one of an earlier export is removed, anything else in the folder (the saved
+# optimizer request, the command-line result, the data survey) is not ours to touch
+RESULT_NAMES = ("backtest", "optimizer", "validation", "stats", "verify", "signal", "stray", "meta")
+
+
 def save_local(files: dict[str, bytes], root: Path) -> Path:
     d = root / LOCAL_DIR
-    if d.exists():
-        shutil.rmtree(d, ignore_errors=True)
+    for name in RESULT_NAMES:
+        (d / f"{name}.json").unlink(missing_ok=True)
     for path, data in files.items():
         p = d / Path(path).name
         p.parent.mkdir(parents=True, exist_ok=True)

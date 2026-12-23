@@ -309,13 +309,25 @@ def _raw_for(db, sid: int, start: int | None, end: int | None, p: "DiscountParam
         raw = _feed_nav(real, sid, raw, (p.dataset, p.tse_grid_sec if p.dataset == "tse" else 0,
                                          p.stray_pct if p.dataset == "tse" else 0,
                                          p.stray_latency_s if p.dataset == "tse" and p.stray_pct > 0 else 0))
+        raw, book = _unsplit(sid, raw, book)
         if start or end:
             ds = [r[0] for r in raw]
             a = _bs.bisect_left(ds, start) if start else 0
             b = _bs.bisect_right(ds, end) if end else len(raw)
             raw = raw[a:b]
         return _dedupe(raw), book
-    return _dedupe(_feed_nav(db, sid, db.get_nav_intraday(sid, start, end), ("dump", start, end))), None
+    raw = _feed_nav(db, sid, db.get_nav_intraday(sid, start, end), ("dump", start, end))
+    return _dedupe(_unsplit(sid, raw, None)[0]), None
+
+
+SPLITS: dict = {}           # fund -> [(first day in the new units, factor)] found at its latest load
+
+
+def _unsplit(sid: int, raw: list, book):
+    """Rows and book with the fund's unit splits taken out (everything in the latest units, see ``fund_splits``)."""
+    import fund_splits as FS
+    SPLITS[sid] = found = FS.detect(raw)
+    return FS.adjust(raw, book, found)
 
 
 def _stray_extra(db, sid: int, p: "DiscountParams") -> list:
@@ -2635,6 +2647,8 @@ def run_discount_backtest(db, cats: list[str] | None = None, symbols: list[str] 
         "period": [d0, d1],
         "warmup": warm_info,
         "nav_source": _nav_source_info(loaded),
+        # unit splits taken out of the data (prices, NAVs and units of earlier days are in the latest units)
+        "splits": [{"symbol": l["label"], "date": day, "factor": f} for l in loaded for day, f in SPLITS.get(l["sid"]) or []],
         "signals": len({(t.symbol, t.entry_date, t.entry_time) for t in raw_trades}),
         "trades": trade_dicts,
         "loss_causes": loss_causes,
